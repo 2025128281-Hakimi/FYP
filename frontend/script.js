@@ -1,4 +1,18 @@
 // =============================================================
+// OVERALL SCORE SETTINGS
+// COMBINED_SCORE = true : overall score = 50% Conformer model + 50% the four metric scores.
+// COMBINED_SCORE = false: old behaviour, overall score and label from the Conformer only.
+// =============================================================
+const COMBINED_SCORE = true;
+const MODEL_WEIGHT = 0.5;
+
+function labelFromScore(score) {
+    if (score >= 80) return "good";
+    if (score < 55) return "poor";
+    return "average";
+}
+
+// =============================================================
 // NAV TOGGLE (mobile hamburger menu) - runs on every page
 // =============================================================
 
@@ -108,6 +122,11 @@ if (startAnalysis && stopAnalysis) {
     
     let mediaRecorder = null;
     let recordedChunks = [];
+
+    // Pause / resume
+    const pauseAnalysis = document.getElementById("pauseAnalysis");
+    let isPaused = false;
+    let pausedAt = 0;
 
     // ---------------------------------------------------------
     // Helpers
@@ -581,7 +600,7 @@ if (startAnalysis && stopAnalysis) {
        
         recognition.onend = function () {
             flushPendingInterim();
-            if (audioContext && audioContext.state !== "closed") {
+            if (!isPaused && audioContext && audioContext.state !== "closed") {
                 try { recognition.start(); } catch (e) { /* already running */ }
             }
         };
@@ -655,17 +674,93 @@ if (startAnalysis && stopAnalysis) {
 
         setupSpeechRecognition();
         audioLoop();
+        startTimer();
 
+        isPaused = false;
+        if (pauseAnalysis) {
+            pauseAnalysis.disabled = false;
+            pauseAnalysis.textContent = "⏸ Pause";
+            pauseAnalysis.classList.remove("paused");
+        }
+    });
+
+    function startTimer() {
         timerInterval = setInterval(function () {
             seconds++;
             timerEl.textContent = formatTimer(seconds);
             updateLiveMetrics();
         }, 1000);
-    });
+    }
+
+    // Freezes everything: timer, recording, speech-to-text and the pitch/pause loop.
+    // The paused time is not counted in the speech rate or sent to the model.
+    function pauseSession() {
+        isPaused = true;
+        pausedAt = Date.now();
+        clearInterval(timerInterval);
+        cancelAnimationFrame(animationFrameId);
+        if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.pause();
+        if (recognition) {
+            try { recognition.stop(); } catch (e) { /* not running */ }
+        }
+        if (audioContext && audioContext.state === "running") audioContext.suspend();
+
+        pauseAnalysis.textContent = "▶ Resume";
+        pauseAnalysis.classList.add("paused");
+        timerEl.classList.add("paused");
+        showBanner("info", "Paused. Click Resume when you're ready to continue.");
+        setTip("Paused", "Take your time. Click Resume to continue your presentation.", "");
+        tipMain.classList.remove("tip-good", "tip-warn");
+    }
+
+    // Moves every timestamp forward by the paused time, so the 30-second tip
+    // window and the speech rate act as if the pause never happened.
+    function skipPausedTime() {
+        if (!isPaused) return;
+        const gap = Date.now() - pausedAt;
+        sessionStartTime += gap;
+        lastSoundTime += gap;
+        if (lastTipChange) lastTipChange += gap;
+        wordEvents.forEach((e) => { e.t += gap; });
+        pitchSamples.forEach((p) => { p.t += gap; });
+        fillerTimes = fillerTimes.map((t) => t + gap);
+        pauseTimes = pauseTimes.map((t) => t + gap);
+        isSilent = false;   // the break itself is not a hesitation pause
+        isPaused = false;
+    }
+
+    function resumeSession() {
+        skipPausedTime();
+        if (audioContext && audioContext.state === "suspended") audioContext.resume();
+        if (mediaRecorder && mediaRecorder.state === "paused") mediaRecorder.resume();
+        if (recognition) {
+            try { recognition.start(); } catch (e) { /* already running */ }
+        }
+        audioLoop();
+        startTimer();
+
+        pauseAnalysis.textContent = "⏸ Pause";
+        pauseAnalysis.classList.remove("paused");
+        timerEl.classList.remove("paused");
+        hideBanner();
+        currentTipKey = "";
+        updateLiveMetrics();
+    }
+
+    if (pauseAnalysis) {
+        pauseAnalysis.addEventListener("click", function () {
+            if (isPaused) resumeSession();
+            else pauseSession();
+        });
+    }
 
     stopAnalysis.addEventListener("click", async function () {
         clearInterval(timerInterval);
         cancelAnimationFrame(animationFrameId);
+        // Stopping while paused: don't count the paused time either.
+        skipPausedTime();
+        if (pauseAnalysis) pauseAnalysis.disabled = true;
+        timerEl.classList.remove("paused");
 
         stopAnalysis.disabled = true;
         stopAnalysis.textContent = "Analysing...";
@@ -709,9 +804,7 @@ if (startAnalysis && stopAnalysis) {
         const pitchMean = pitchHistory.length ? Math.round(mean(pitchHistory)) : 0;
         const pitchStd = pitchHistory.length ? Math.round(stdDev(pitchHistory)) : 0;
 
-        let qualityLabel = "average";
-        if (scores.overall >= 80) qualityLabel = "good";
-        else if (scores.overall < 55) qualityLabel = "poor";
+        const qualityLabel = labelFromScore(scores.overall);
 
         const results = {
             wpm,
@@ -751,13 +844,29 @@ if (startAnalysis && stopAnalysis) {
                 }
 
                 if (resp.ok && data.status === "ok") {
-                    results.qualityLabel = data.quality_label;
                     results.modelUsed = true;
+                    results.modelLabel = data.quality_label;
                     results.modelConfidence = Math.round(data.confidence * 100);
-                 
+
                     const band = { good: [80, 100], average: [55, 79], poor: [0, 54] }[data.quality_label];
                     if (band) {
-                        results.overallScore = Math.round(band[0] + data.confidence * (band[1] - band[0]));
+                        const modelScore = Math.round(band[0] + data.confidence * (band[1] - band[0]));
+                        const metricScores = [results.rateScore, results.pitchScore, results.pauseScore, results.fillerScore]
+                            .filter((s) => s !== null);
+                        results.modelScore = modelScore;
+                        results.metricsScore = Math.round(mean(metricScores));
+
+                        if (COMBINED_SCORE) {
+                            // Half from the Conformer (how the voice sounds), half from the four
+                            // measured metrics (pace, pitch, pauses, fillers).
+                            results.overallScore = Math.round(
+                                MODEL_WEIGHT * modelScore + (1 - MODEL_WEIGHT) * results.metricsScore);
+                            results.qualityLabel = labelFromScore(results.overallScore);
+                        } else {
+                            // Old behaviour: score and label from the Conformer only.
+                            results.overallScore = modelScore;
+                            results.qualityLabel = data.quality_label;
+                        }
                     }
                 }
             } catch (err) {
@@ -792,6 +901,14 @@ if (overallScoreEl) {
         overallLabelEl.textContent = r.qualityLabel.toUpperCase();
         overallLabelEl.classList.remove("good", "average", "poor");
         overallLabelEl.classList.add(r.qualityLabel);
+
+        // The Conformer's own rating, shown separately from the combined score.
+        const modelRatingEl = document.getElementById("modelRating");
+        if (modelRatingEl) {
+            modelRatingEl.textContent = r.modelUsed && r.modelLabel
+                ? "Model rating: " + r.modelLabel.toUpperCase() + " (" + r.modelConfidence + "% confidence)"
+                : "Model rating: not available (score from the measurements only)";
+        }
 
         const scoreCircleEl = document.querySelector(".score-circle");
         if (scoreCircleEl) {
@@ -925,6 +1042,79 @@ async function loadAiRecommendations(r, improveList, overallFeedbackText, note) 
     note.textContent = "Personalised by AI from your measurements.";
 }
 
+// Fills the formal report that Download Report prints. It reads the saved results
+// (including the AI feedback once it has loaded), so it is rebuilt just before printing.
+function buildFormalReport() {
+    const report = document.getElementById("formalReport");
+    const stored = sessionStorage.getItem("presentationResults");
+    if (!report || !stored) return;
+    const r = JSON.parse(stored);
+    const ai = r.aiRecommendations || null;
+
+    const set = function (id, text) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+    };
+    const capital = function (s) { return s.charAt(0).toUpperCase() + s.slice(1); };
+    const secsTotal = r.durationSec || 0;
+    const speechOk = r.recognitionSupported !== false;
+    const fillerOk = speechOk || r.fillerDetectedBy === "model";
+
+    set("frDate", new Date().toLocaleDateString("en-GB", {
+        day: "numeric", month: "long", year: "numeric",
+    }));
+    set("frDuration", Math.floor(secsTotal / 60) + " min " + (secsTotal % 60) + " sec");
+    set("frScore", r.overallScore + " / 100");
+    set("frRating", capital(r.qualityLabel));
+    set("frModelRating", r.modelUsed && r.modelLabel ? capital(r.modelLabel) : "Not available");
+    set("frConfidence", r.modelUsed && r.modelConfidence !== null ? r.modelConfidence + "%" : "Not available");
+
+    // Same thresholds as the Results page.
+    const rows = [
+        ["Speech Rate", speechOk ? r.wpm + " WPM" : "N/A", "110 - 160 WPM",
+            !speechOk ? "Not measured" : r.wpm < 110 ? "Too slow" : r.wpm > 160 ? "Too fast" : "Good pace"],
+        ["Pitch Variation", r.pitchStd + " Hz", "15 - 70 Hz",
+            r.pitchStd < 15 ? "Monotone" : r.pitchStd > 70 ? "Too variable" : "Natural variation"],
+        ["Pauses", String(r.pauseCount), "0 - 4",
+            r.pauseCount <= 4 ? "Acceptable" : "Too frequent"],
+        ["Filler Words", fillerOk ? String(r.fillerCount) : "N/A", "0 - 2",
+            !fillerOk ? "Not measured" : r.fillerCount <= 2 ? "Well controlled" : "Should be reduced"],
+    ];
+    const tbody = document.getElementById("frMetrics");
+    tbody.innerHTML = "";
+    rows.forEach(function (cells) {
+        const tr = document.createElement("tr");
+        cells.forEach(function (text) {
+            const td = document.createElement("td");
+            td.textContent = text;
+            tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+    });
+
+    set("frOverall", ai && ai.overall ? ai.overall : "AI feedback was not available when this report was created.");
+
+    const fillList = function (id, items, emptyText) {
+        const list = document.getElementById(id);
+        list.innerHTML = "";
+        (items && items.length ? items : [{ title: "", text: emptyText }]).forEach(function (item) {
+            const li = document.createElement("li");
+            if (item.title) {
+                const b = document.createElement("strong");
+                b.textContent = item.title + ". ";
+                li.appendChild(b);
+            }
+            li.appendChild(document.createTextNode(item.text));
+            list.appendChild(li);
+        });
+    };
+    fillList("frStrengths", ai && ai.strengths, "No strengths were listed for this session.");
+    fillList("frImprovements", ai && ai.improvements, "No major areas for improvement were found.");
+}
+
+// Ctrl+P prints the same formal report as the Download Report button.
+window.addEventListener("beforeprint", buildFormalReport);
+
 if (strengthsList) {
 
     const stored = sessionStorage.getItem("presentationResults");
@@ -960,7 +1150,14 @@ const downloadReport = document.getElementById("downloadReport");
 
 if (downloadReport) {
     downloadReport.addEventListener("click", function () {
-      
+        // The page title becomes the suggested PDF file name.
+        const originalTitle = document.title;
+        const d = new Date();
+        const stamp = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" +
+            String(d.getDate()).padStart(2, "0");
+        document.title = "Presentation_Report_" + stamp;
+        buildFormalReport();
         window.print();
+        document.title = originalTitle;
     });
 }

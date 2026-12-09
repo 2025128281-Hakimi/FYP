@@ -24,7 +24,10 @@ app = Flask(
     template_folder=FRONTEND_DIR,
 )
 
-MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "presentation_conformer.keras")
+# Set CONFORMER_MODEL to try another trained model (e.g. ..\Result\v2_expA\conformer.keras)
+# without replacing the deployed one. Not set = the deployed model.
+MODEL_PATH = os.path.abspath(os.environ.get("CONFORMER_MODEL") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "presentation_conformer.keras"))
 FILLER_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "filler_detector.keras")
 LABEL_NAMES = {idx: name for name, idx in LABEL_MAP.items()}
 

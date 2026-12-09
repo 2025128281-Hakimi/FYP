@@ -65,15 +65,19 @@ class MHSAModule(layers.Layer):
 
 @register_keras_serializable(package="conformer_model")
 class ConvolutionModule(layers.Layer):
-    def __init__(self, d_model: int, kernel_size: int = 31, dropout: float = 0.1, **kwargs):
+    def __init__(self, d_model: int, kernel_size: int = 31, dropout: float = 0.1,
+                 norm: str = "batch", **kwargs):
         super().__init__(**kwargs)
+        self.norm = norm
         self.ln = layers.LayerNormalization()
         self.pointwise_conv1 = layers.Conv1D(d_model * 2, kernel_size=1)
         self.glu = layers.Activation("sigmoid")
         self.depthwise_conv = layers.SeparableConv1D(
             d_model, kernel_size=kernel_size, padding="same"
         )
-        self.bn = layers.BatchNormalization()
+        # "batch" = original design (the deployed model). "layer" = LayerNormalization,
+        # which doesn't depend on batch statistics, so validation is more stable.
+        self.bn = layers.LayerNormalization() if norm == "layer" else layers.BatchNormalization()
         self.swish = layers.Activation("swish")
         self.pointwise_conv2 = layers.Conv1D(d_model, kernel_size=1)
         self.dropout = layers.Dropout(dropout)
@@ -84,7 +88,7 @@ class ConvolutionModule(layers.Layer):
         a, b = tf.split(y, num_or_size_splits=2, axis=-1)
         y = a * self.glu(b)
         y = self.depthwise_conv(y)
-        y = self.bn(y, training=training)
+        y = self.bn(y) if self.norm == "layer" else self.bn(y, training=training)
         y = self.swish(y)
         y = self.pointwise_conv2(y)
         y = self.dropout(y, training=training)
@@ -94,11 +98,11 @@ class ConvolutionModule(layers.Layer):
 @register_keras_serializable(package="conformer_model")
 class ConformerBlock(layers.Layer):
     def __init__(self, d_model: int, num_heads: int = 4, ff_expansion: int = 4,
-                 conv_kernel_size: int = 31, dropout: float = 0.1, **kwargs):
+                 conv_kernel_size: int = 31, dropout: float = 0.1, norm: str = "batch", **kwargs):
         super().__init__(**kwargs)
         self.ff1 = FeedForwardModule(d_model, ff_expansion, dropout)
         self.mhsa = MHSAModule(d_model, num_heads, dropout)
-        self.conv = ConvolutionModule(d_model, conv_kernel_size, dropout)
+        self.conv = ConvolutionModule(d_model, conv_kernel_size, dropout, norm=norm)
         self.ff2 = FeedForwardModule(d_model, ff_expansion, dropout)
         self.final_ln = layers.LayerNormalization()
 
@@ -118,13 +122,15 @@ def build_conformer_model(
     num_heads: int = 4,
     dropout: float = 0.1,
     normalizer: layers.Layer = None,
+    norm: str = "batch",
 ) -> tf.keras.Model:
     inputs = layers.Input(shape=input_shape, name="mfcc_input")
 
     x = normalizer(inputs) if normalizer is not None else inputs
     x = ConvSubsampling(d_model)(x)
     for i in range(num_blocks):
-        x = ConformerBlock(d_model, num_heads, dropout=dropout, name=f"conformer_block_{i}")(x)
+        x = ConformerBlock(d_model, num_heads, dropout=dropout, norm=norm,
+                           name=f"conformer_block_{i}")(x)
 
     x = layers.GlobalAveragePooling1D()(x)
     x = layers.Dense(d_model, activation="swish")(x)

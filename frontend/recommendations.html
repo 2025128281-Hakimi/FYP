@@ -36,7 +36,62 @@
     </nav>
 
 
-    
+    <!-- Formal report: hidden on screen, it is the only thing printed by Download Report.
+         script.js (buildFormalReport) fills it from the saved results. -->
+    <article class="formal-report" id="formalReport" aria-hidden="true">
+
+        <header class="fr-header">
+            <p class="fr-system">Presentation Coaching System</p>
+            <h1>Presentation Report</h1>
+            <table class="fr-meta">
+                <tr><th>Date</th><td id="frDate">-</td></tr>
+                <tr><th>Presentation Length</th><td id="frDuration">-</td></tr>
+            </table>
+        </header>
+
+        <section>
+            <h2>Overall Result</h2>
+            <table class="fr-table">
+                <tr><th>Overall Score</th><td id="frScore">-</td></tr>
+                <tr><th>Overall Rating</th><td id="frRating">-</td></tr>
+                <tr><th>Conformer Model Rating</th><td id="frModelRating">-</td></tr>
+                <tr><th>Model Confidence</th><td id="frConfidence">-</td></tr>
+            </table>
+        </section>
+
+        <section>
+            <h2>Performance Measurements</h2>
+            <table class="fr-table fr-grid">
+                <thead>
+                    <tr><th>Metric</th><th>Result</th><th>Recommended Range</th><th>Assessment</th></tr>
+                </thead>
+                <tbody id="frMetrics"></tbody>
+            </table>
+        </section>
+
+        <section>
+            <h2>Overall Feedback</h2>
+            <p id="frOverall">-</p>
+        </section>
+
+        <section>
+            <h2>Strengths</h2>
+            <ol id="frStrengths"></ol>
+        </section>
+
+        <section>
+            <h2>Areas for Improvement</h2>
+            <ol id="frImprovements"></ol>
+        </section>
+
+        <footer class="fr-footer">
+            Disclaimer: This report is generated automatically for practice purposes only.
+        </footer>
+
+    </article>
+
+
+
     <section class="recommendation-header">
 
         <h1>Your Recommendations</h1>
@@ -115,6 +170,8 @@
         </button>
 
     </section>
+
+
 
 
     <script src="script.js"></script>

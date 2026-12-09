@@ -1,0 +1,7 @@
+class,precision,recall,f1-score,support
+poor,0.495,0.641,0.558,730
+average,0.55,0.292,0.381,1162
+good,0.377,0.644,0.475,464
+accuracy,,,0.469,
+macro avg,0.474,0.526,0.472,2356
+weighted avg,0.499,0.469,0.455,2356

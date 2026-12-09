@@ -1,8 +1,11 @@
 import argparse
 import csv
 import glob
+import json
 import os
 import re
+import zlib
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 import soundfile as sf
@@ -10,9 +13,10 @@ import tensorflow as tf
 from sklearn.metrics import precision_recall_fscore_support
 from sklearn.utils.class_weight import compute_class_weight
 
-from preprocessing import TARGET_SR
+from preprocessing import TARGET_SR, augment_audio, clean_audio
 from features import extract_mfcc
 from conformer_model import build_conformer_model
+from rubric import label_from_features
 
 LABEL_MAP = {"poor": 0, "average": 1, "good": 2}
 LABEL_NAMES = [name for name, _ in sorted(LABEL_MAP.items(), key=lambda kv: kv[1])]
@@ -21,6 +25,10 @@ LABEL_NAMES = [name for name, _ in sorted(LABEL_MAP.items(), key=lambda kv: kv[1
 MAX_FRAMES = 1200
 
 WINDOW_SUFFIX = re.compile(r"_win\d+$")
+
+LABEL_REPORT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tedlium_label_report.csv")
+METRICS = ["speech_rate_wpm", "filler_per_min", "pause_per_min", "pitch_std_hz"]
+AUG_PART_SIZE = 250
 
 
 def pad_or_truncate(mfcc: np.ndarray, max_frames: int = MAX_FRAMES) -> np.ndarray:
@@ -80,6 +88,119 @@ def load_labeled_dataset(data_dir: str, cache_path: str = None, force_refresh: b
     if return_files:
         return X, y, files
     return X, y
+
+
+def read_audio(path: str) -> np.ndarray:
+    audio, sr = sf.read(path)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    if sr != TARGET_SR:
+        import librosa
+        audio = librosa.resample(audio.astype(np.float32), orig_sr=sr, target_sr=TARGET_SR)
+    return audio.astype(np.float32)
+
+
+def rubric_labels(files: np.ndarray, version: str) -> np.ndarray:
+    """Labels from the measurements in tedlium_label_report.csv, using the chosen rubric
+    version. The .wav files stay in their v1 folders; only the labels change."""
+    with open(LABEL_REPORT, newline="", encoding="utf-8") as f:
+        metrics = {r["clip_id"]: {k: float(r[k]) for k in METRICS} for r in csv.DictReader(f)}
+    missing = [n for n in files if n not in metrics]
+    if missing:
+        raise SystemExit(f"{len(missing)} clips are missing from {LABEL_REPORT}, e.g. {missing[0]}")
+    return np.array([LABEL_MAP[label_from_features(metrics[n], version)[0]] for n in files],
+                    dtype=np.int32)
+
+
+def _augment_one(task):
+    """One augmented copy of a clip, cleaned exactly like a live recording, as MFCCs.
+    The random generator is seeded by the clip name, so a stopped build gives the same
+    result when it continues."""
+    path, name, seed = task
+    rng = np.random.RandomState((zlib.crc32(name.encode()) + seed) % (2 ** 32))
+    audio = augment_audio(read_audio(path), TARGET_SR, rng)
+    audio = clean_audio(audio, TARGET_SR)
+    return pad_or_truncate(extract_mfcc(audio, TARGET_SR)).astype(np.float32)
+
+
+def load_augmented(names: np.ndarray, paths: dict, cache_dir: str,
+                   seed: int, workers: int) -> np.ndarray:
+    """Augmented MFCCs for the given clips. Built in parts of AUG_PART_SIZE clips and saved
+    to cache_dir, so Ctrl+C loses at most one part and the next run continues from there."""
+    os.makedirs(cache_dir, exist_ok=True)
+    parts = [names[i:i + AUG_PART_SIZE] for i in range(0, len(names), AUG_PART_SIZE)]
+    out = []
+    pool, started = None, False
+    try:
+        for p, part_names in enumerate(parts):
+            part_path = os.path.join(cache_dir, f"part_{p:03d}.npz")
+            if os.path.exists(part_path):
+                cached = np.load(part_path)
+                if list(cached["files"]) == list(part_names):
+                    out.append(cached["X"])
+                    continue
+            if not started:
+                started = True
+                print(f"Building augmented features with {workers} worker(s) "
+                      f"(safe to stop with Ctrl+C - it continues from the last saved part)...")
+                if workers > 1:
+                    pool = ProcessPoolExecutor(max_workers=workers)
+            tasks = [(paths[n], n, seed) for n in part_names]
+            X_part = list(pool.map(_augment_one, tasks, chunksize=4) if pool else map(_augment_one, tasks))
+            X_part = np.array(X_part, dtype=np.float32)
+            tmp = part_path[:-4] + ".tmp.npz"
+            np.savez(tmp, X=X_part, files=part_names)
+            os.replace(tmp, part_path)
+            out.append(X_part)
+            print(f"  augmented part {p + 1}/{len(parts)} saved")
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
+    return np.concatenate(out) if out else np.zeros((0, MAX_FRAMES, 40), np.float32)
+
+
+class TrainingBatches(tf.keras.utils.PyDataset):
+    """Feeds training batches straight from the big feature arrays (no extra copy), with
+    class weights as sample weights, and SpecAugment: random bands of MFCC coefficients and
+    random stretches of time are hidden so the model can't rely on any single detail."""
+
+    def __init__(self, sources, y, class_weight, batch_size, fill_value, spec_augment, seed):
+        super().__init__()
+        self.sources = sources  # list of (feature array, row indexes into that array)
+        self.y = y
+        self.sw = np.array([class_weight[int(c)] for c in y], dtype=np.float32)
+        self.batch_size = batch_size
+        self.fill = fill_value.astype(np.float32)
+        self.spec_augment = spec_augment
+        self.rng = np.random.RandomState(seed)
+        self.order = self.rng.permutation(len(y))
+        self.offsets = np.cumsum([0] + [len(idx) for _, idx in sources])
+
+    def __len__(self):
+        return int(np.ceil(len(self.y) / self.batch_size))
+
+    def _row(self, k):
+        s = np.searchsorted(self.offsets, k, side="right") - 1
+        array, idx = self.sources[s]
+        return array[idx[k - self.offsets[s]]]
+
+    def __getitem__(self, b):
+        ks = self.order[b * self.batch_size:(b + 1) * self.batch_size]
+        x = np.stack([self._row(k) for k in ks]).astype(np.float32)
+        if self.spec_augment:
+            for i in range(len(x)):
+                for _ in range(2):
+                    w = self.rng.randint(0, 6)
+                    f0 = self.rng.randint(0, x.shape[2] - w + 1)
+                    x[i, :, f0:f0 + w] = self.fill[f0:f0 + w]
+                for _ in range(2):
+                    w = self.rng.randint(0, 51)
+                    t0 = self.rng.randint(0, x.shape[1] - w + 1)
+                    x[i, t0:t0 + w, :] = self.fill
+        return x, self.y[ks], self.sw[ks]
+
+    def on_epoch_end(self):
+        self.order = self.rng.permutation(len(self.y))
 
 
 def split_by_talk(files: np.ndarray, val_split: float, test_split: float, seed: int):
@@ -200,6 +321,19 @@ def main():
                               "(use the same command as before, plus --resume)")
     parser.add_argument("--limit", type=int, default=None,
                          help="Train on a random subset of this many clips (quick test)")
+    parser.add_argument("--rubric", choices=["v1", "v2"], default="v1",
+                         help="v1 = labels from the dataset folders (original rubric). "
+                              "v2 = labels recomputed with the TED-fitted rubric in rubric.py")
+    parser.add_argument("--augment", action="store_true",
+                         help="Add one noisy/echoey/laptop-mic copy of every training clip, "
+                              "plus SpecAugment masking during training")
+    parser.add_argument("--workers", type=int, default=4,
+                         help="Processes used to build the augmented features (lower = "
+                              "laptop stays more responsive)")
+    parser.add_argument("--norm", choices=["batch", "layer"], default="batch",
+                         help="Normalization inside the convolution module "
+                              "(batch = original model, layer = more stable validation)")
+    parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42,
                          help="Random seed for the train/val/test split, so it's reproducible - "
                               "evaluate.py needs the EXACT same split to report honest metrics "
@@ -208,11 +342,29 @@ def main():
 
     tf.keras.utils.set_random_seed(args.seed)
 
+    # Never overwrite a finished model (e.g. the deployed presentation_conformer.keras).
+    base = os.path.splitext(args.out)[0]
+    if not args.resume and (os.path.exists(args.out) or os.path.exists(base + "_epochs.csv")):
+        raise SystemExit(f"{args.out} already exists - refusing to overwrite it. "
+                         "Use a different --out, or add --resume to continue that run.")
+    settings_path = base + "_settings.json"
+    if args.resume and os.path.exists(settings_path):
+        with open(settings_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        for key in ("rubric", "augment", "norm", "dropout", "seed", "limit"):
+            if key in saved and saved[key] != getattr(args, key):
+                raise SystemExit(f"--resume must use the same settings as the first run: "
+                                 f"--{key} was {saved[key]}, now {getattr(args, key)}")
+
     cache_path = os.path.join(args.data_dir, "_features_cache.npz")
     print("Loading and featurizing dataset...")
     X, y, files = load_labeled_dataset(args.data_dir, cache_path=cache_path,
                                        force_refresh=args.force_refresh, return_files=True)
     print(f"Total samples: {len(X)}  |  feature shape: {X.shape[1:]}")
+    if args.rubric != "v1":
+        y = rubric_labels(files, args.rubric)
+    print(f"Rubric {args.rubric} labels: " + ", ".join(
+        f"{n} {int(np.sum(y == i))}" for i, n in enumerate(LABEL_NAMES)))
 
     train_idx, val_idx, test_idx, n_talks = split_by_talk(files, args.val_split, args.test_split, args.seed)
     if args.limit:
@@ -228,15 +380,37 @@ def main():
     np.savez(split_path, train_idx=train_idx, val_idx=val_idx, test_idx=test_idx, seed=args.seed)
     print(f"Split by talk ({n_talks} talks): train {len(train_idx)} | val {len(val_idx)} | "
           f"test {len(test_idx)} clips. Saved to {split_path} (for evaluate.py)")
+    with open(settings_path, "w", encoding="utf-8") as f:
+        json.dump({k: getattr(args, k) for k in ("rubric", "augment", "norm", "dropout", "lr",
+                                                 "batch_size", "epochs", "patience", "seed",
+                                                 "limit", "no_early_stop")}, f, indent=2)
 
-    X_train, y_train = X[train_idx], y[train_idx]
+    y_train = y[train_idx]
     X_val, y_val = X[val_idx], y[val_idx]
+    sources = [(X, train_idx)]
+    if args.augment:
+        names = files[train_idx]
+        paths = {os.path.splitext(os.path.basename(pth))[0]: pth
+                 for label_name in LABEL_MAP
+                 for pth in glob.glob(os.path.join(args.data_dir, label_name, "*.wav"))}
+        cache_dir = os.path.join(args.data_dir, "_augmented_cache"
+                                 + (f"_limit{args.limit}" if args.limit else ""))
+        X_aug = load_augmented(names, paths, cache_dir, args.seed, args.workers)
+        sources.append((X_aug, np.arange(len(X_aug))))
+        y_train = np.concatenate([y_train, y_train])
+        print(f"Training on {len(y_train)} clips ({len(train_idx)} original + "
+              f"{len(X_aug)} augmented copies)")
 
     weights = compute_class_weight("balanced", classes=np.arange(len(LABEL_NAMES)), y=y_train)
     class_weight = {i: float(w) for i, w in enumerate(weights)}
     print("Class weights: " + ", ".join(f"{LABEL_NAMES[i]} {w:.2f}" for i, w in class_weight.items()))
 
-    base = os.path.splitext(args.out)[0]
+    # SpecAugment hides parts of the MFCCs by filling them with the average value, which
+    # becomes 0 after the model's own normalization layer.
+    fill_value = X[train_idx[::10]].reshape(-1, X.shape[-1]).mean(axis=0)
+    train_batches = TrainingBatches(sources, y_train, class_weight, args.batch_size,
+                                    fill_value, spec_augment=args.augment, seed=args.seed)
+
     epochs_csv = base + "_epochs.csv"
     last_path = base + "_last.keras"
 
@@ -254,10 +428,11 @@ def main():
         # MFCC values range from about -600 to +200; the model learns far better on
         # standardised input. The layer is saved inside the model, so main.py needs no change.
         normalizer = tf.keras.layers.Normalization(axis=-1, name="mfcc_norm")
-        normalizer.adapt(X_train.reshape(-1, X.shape[-1])[::50])
+        normalizer.adapt(X[train_idx].reshape(-1, X.shape[-1])[::50])
 
         model = build_conformer_model(
-            input_shape=X.shape[1:], num_classes=len(LABEL_MAP), normalizer=normalizer
+            input_shape=X.shape[1:], num_classes=len(LABEL_MAP), normalizer=normalizer,
+            dropout=args.dropout, norm=args.norm,
         )
         model.compile(
             optimizer=tf.keras.optimizers.Adam(learning_rate=args.lr),
@@ -287,11 +462,9 @@ def main():
             monitor="val_macro_f1", mode="max", patience=args.patience))
 
     model.fit(
-        X_train, y_train,
+        train_batches,
         epochs=args.epochs,
         initial_epoch=initial_epoch,
-        batch_size=args.batch_size,
-        class_weight=class_weight,
         callbacks=callbacks,
     )
 

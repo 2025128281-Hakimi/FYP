@@ -13,7 +13,7 @@ except ImportError:
         "(same venv you've been using for everything else)."
     )
 
-from train import LABEL_MAP, load_labeled_dataset
+from train import LABEL_MAP, load_labeled_dataset, rubric_labels
 
 
 import conformer_model
@@ -75,7 +75,19 @@ def main():
                          help="Defaults to evaluation_report.csv in the model's folder")
     parser.add_argument("--out_confusion_matrix", type=str, default=None,
                          help="Defaults to confusion_matrix.png in the model's folder")
+    parser.add_argument("--rubric", choices=["v1", "v2"], default=None,
+                         help="Which rubric's labels to score against. Defaults to the one "
+                              "saved in <model>_settings.json by train.py, else v1")
     args = parser.parse_args()
+
+    settings_path = os.path.splitext(args.model)[0] + "_settings.json"
+    if args.rubric is None:
+        args.rubric = "v1"
+        if os.path.exists(settings_path):
+            import json
+            with open(settings_path, encoding="utf-8") as f:
+                args.rubric = json.load(f).get("rubric", "v1")
+    print(f"Scoring against rubric {args.rubric} labels")
 
     model_dir = os.path.dirname(args.model)
     args.out_report = args.out_report or os.path.join(model_dir, "evaluation_report.csv")
@@ -89,7 +101,10 @@ def main():
         )
 
     print("Loading cached features...")
-    X, y = load_labeled_dataset(args.data_dir, cache_path=cache_path, force_refresh=False)
+    X, y, files = load_labeled_dataset(args.data_dir, cache_path=cache_path, force_refresh=False,
+                                       return_files=True)
+    if args.rubric != "v1":
+        y = rubric_labels(files, args.rubric)
 
     split_path = args.model + ".split.npz"
     print(f"Loading train/val split from {split_path}...")

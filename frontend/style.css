@@ -2322,3 +2322,216 @@ a:focus-visible {
     max-height: calc(4.5em + 20px);   /* 3 lines + padding, so the box doesn't keep growing */
     overflow-y: auto;
 }
+
+/* ---------- Pause / Resume button (analysis page) ---------- */
+.stop-container {
+    gap: 14px;
+    flex-wrap: wrap;
+}
+
+#pauseAnalysis {
+    background: white;
+    color: var(--primary-dark);
+    border: 2px solid var(--primary);
+    border-radius: 14px;
+    padding: 11px 36px;
+    font-size: 16px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    transition: transform 0.2s, background 0.2s, color 0.2s;
+}
+
+#pauseAnalysis:hover:not(:disabled) {
+    transform: translateY(-2px);
+    background: var(--primary-soft);
+}
+
+#pauseAnalysis.paused {
+    background: linear-gradient(135deg, var(--primary), var(--primary-dark));
+    color: white;
+    border-color: transparent;
+}
+
+#pauseAnalysis:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.timer.paused {
+    animation: timer-blink 1.2s ease-in-out infinite;
+}
+
+@keyframes timer-blink {
+    50% { opacity: 0.35; }
+}
+
+/* =========================================================
+   DOWNLOADED REPORT (print / Save as PDF)
+   A formal document, not a copy of the web page. The .formal-report
+   article is hidden on screen and is the only thing that prints.
+========================================================= */
+
+.formal-report {
+    display: none;
+}
+
+@media print {
+
+    @page {
+        size: A4;
+        margin: 16mm 18mm;
+    }
+
+    html, body {
+        background: #ffffff !important;
+    }
+
+    body > *:not(.formal-report) {
+        display: none !important;
+    }
+
+    .formal-report {
+        display: block;
+        font-family: "Times New Roman", Times, serif;
+        font-size: 11.5pt;
+        line-height: 1.4;
+        color: #000000;
+    }
+
+    .formal-report * {
+        animation: none !important;
+        box-shadow: none !important;
+    }
+
+    .fr-header {
+        text-align: center;
+        border-bottom: 1.5pt solid #000000;
+        padding-bottom: 10pt;
+        margin-bottom: 14pt;
+    }
+
+    .formal-report .fr-system {
+        text-align: center;
+        font-weight: bold;
+        font-size: 10pt;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        margin: 0;
+    }
+
+    .formal-report h1 {
+        font-family: inherit;
+        font-size: 18pt;
+        font-weight: normal;
+        letter-spacing: 0;
+        color: #000000;
+        margin: 4pt 0 10pt;
+    }
+
+    /* Each section starts with a shaded title bar, so the five parts are easy to tell apart. */
+    .formal-report h2 {
+        font-family: inherit;
+        font-size: 11pt;
+        font-weight: bold;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: #000000;
+        background: #e8e8e8 !important;
+        border-left: 4pt solid #000000;
+        padding: 3pt 8pt;
+        margin: 0 0 7pt;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+        break-after: avoid;
+    }
+
+    .formal-report section {
+        break-inside: avoid;
+        margin-top: 14pt;
+    }
+
+    /* Text sections sit slightly indented under their title bar. */
+    .formal-report section > p,
+    .formal-report section > ol {
+        margin-left: 12pt;
+    }
+
+    .formal-report p {
+        margin: 0;
+        text-align: justify;
+        color: #000000;
+    }
+
+    .fr-meta {
+        margin: 0 auto;
+        border-collapse: collapse;
+        font-size: 10.5pt;
+    }
+
+    .fr-meta th,
+    .fr-meta td {
+        padding: 1pt 8pt;
+        text-align: left;
+        font-weight: normal;
+    }
+
+    .fr-meta th::after {
+        content: ":";
+    }
+
+    .fr-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 11pt;
+    }
+
+    .fr-table th,
+    .fr-table td {
+        border: 0.75pt solid #000000;
+        padding: 4pt 8pt;
+        text-align: left;
+        vertical-align: top;
+    }
+
+    .fr-table > tr > th,
+    .fr-table > tbody > tr > th {
+        width: 45%;
+        font-weight: bold;
+    }
+
+    .fr-grid thead th {
+        background: #e6e6e6 !important;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+        font-weight: bold;
+    }
+
+    .formal-report ol {
+        margin: 0;
+        padding-left: 18pt;
+    }
+
+    .formal-report li {
+        margin-bottom: 3pt;
+        text-align: justify;
+    }
+
+    .fr-footer {
+        margin-top: 14pt;
+        padding-top: 5pt;
+        break-inside: avoid;
+        border-top: 0.75pt solid #000000;
+        font-size: 9pt;
+        font-style: italic;
+        text-align: center;
+    }
+}
+
+/* Conformer model's own rating, under the combined overall label (Results page) */
+.overall-card .model-rating {
+    margin: 4px 0 10px;
+    font-size: 0.85rem;
+    color: var(--text-light, #6b7280);
+}
+.overall-card .model-rating:empty { display: none; }
