@@ -15,7 +15,7 @@ from sklearn.utils.class_weight import compute_class_weight
 
 from preprocessing import TARGET_SR, augment_audio, clean_audio
 from features import extract_mfcc
-from conformer_model import build_conformer_model
+from conformer_model import build_conformer_model, sparse_focal_loss
 from rubric import label_from_features
 
 LABEL_MAP = {"poor": 0, "average": 1, "good": 2}
@@ -247,6 +247,7 @@ class EpochMetrics(tf.keras.callbacks.Callback):
             "val_loss": round(float(-np.mean(np.log(p_true))), 4),
             "val_accuracy": round(float(np.mean(pred == self.y_val)), 4),
             "val_macro_f1": round(float(np.mean(f1)), 4),
+            "learning_rate": float(self.model.optimizer.learning_rate.numpy()),
         }
         for i, name in enumerate(LABEL_NAMES):
             row[f"{name}_precision"] = round(float(p[i]), 4)
@@ -334,6 +335,15 @@ def main():
                          help="Normalization inside the convolution module "
                               "(batch = original model, layer = more stable validation)")
     parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--oversample_good", type=int, default=0,
+                         help="Extra noisy copies of every 'good' training clip (needs --augment)")
+    parser.add_argument("--focal_loss", action="store_true",
+                         help="Focal loss instead of cross-entropy (focuses on hard clips)")
+    parser.add_argument("--weight_decay", type=float, default=0.0,
+                         help="Weight decay for AdamW (0 = plain Adam, as in the earlier runs)")
+    parser.add_argument("--reduce_lr", action="store_true",
+                         help="Halve the learning rate when validation macro F1 stops "
+                              "improving for 2 epochs")
     parser.add_argument("--seed", type=int, default=42,
                          help="Random seed for the train/val/test split, so it's reproducible - "
                               "evaluate.py needs the EXACT same split to report honest metrics "
@@ -351,7 +361,8 @@ def main():
     if args.resume and os.path.exists(settings_path):
         with open(settings_path, encoding="utf-8") as f:
             saved = json.load(f)
-        for key in ("rubric", "augment", "norm", "dropout", "seed", "limit"):
+        for key in ("rubric", "augment", "norm", "dropout", "seed", "limit",
+                    "oversample_good", "focal_loss", "weight_decay", "reduce_lr"):
             if key in saved and saved[key] != getattr(args, key):
                 raise SystemExit(f"--resume must use the same settings as the first run: "
                                  f"--{key} was {saved[key]}, now {getattr(args, key)}")
@@ -383,7 +394,9 @@ def main():
     with open(settings_path, "w", encoding="utf-8") as f:
         json.dump({k: getattr(args, k) for k in ("rubric", "augment", "norm", "dropout", "lr",
                                                  "batch_size", "epochs", "patience", "seed",
-                                                 "limit", "no_early_stop")}, f, indent=2)
+                                                 "limit", "no_early_stop", "oversample_good",
+                                                 "focal_loss", "weight_decay", "reduce_lr")},
+                  f, indent=2)
 
     y_train = y[train_idx]
     X_val, y_val = X[val_idx], y[val_idx]
@@ -397,9 +410,23 @@ def main():
                                  + (f"_limit{args.limit}" if args.limit else ""))
         X_aug = load_augmented(names, paths, cache_dir, args.seed, args.workers)
         sources.append((X_aug, np.arange(len(X_aug))))
+        y_orig = y_train
         y_train = np.concatenate([y_train, y_train])
         print(f"Training on {len(y_train)} clips ({len(train_idx)} original + "
               f"{len(X_aug)} augmented copies)")
+
+        # Extra noisy copies of the 'good' clips, each with different random noise/echo,
+        # kept in their own folders so the cache above (used by Experiments A/B) is untouched.
+        good_names = names[y_orig == LABEL_MAP["good"]]
+        for k in range(1, args.oversample_good + 1):
+            extra_dir = os.path.join(args.data_dir, f"_augmented_cache_{args.rubric}_good_copy{k}"
+                                     + (f"_limit{args.limit}" if args.limit else ""))
+            X_good = load_augmented(good_names, paths, extra_dir, args.seed + 1000 * k, args.workers)
+            sources.append((X_good, np.arange(len(X_good))))
+            y_train = np.concatenate([y_train, np.full(len(X_good), LABEL_MAP["good"], np.int32)])
+            print(f"  + {len(X_good)} extra 'good' copies (copy {k}) -> {len(y_train)} clips")
+    elif args.oversample_good:
+        raise SystemExit("--oversample_good needs --augment")
 
     weights = compute_class_weight("balanced", classes=np.arange(len(LABEL_NAMES)), y=y_train)
     class_weight = {i: float(w) for i, w in enumerate(weights)}
@@ -420,8 +447,8 @@ def main():
             raise SystemExit(f"Nothing to resume: {last_path} or {epochs_csv} not found. "
                              "Run without --resume to start training.")
         with open(epochs_csv, newline="", encoding="utf-8") as f:
-            done_rows = [{k: (int(v) if k == "epoch" else float(v)) for k, v in r.items()}
-                         for r in csv.DictReader(f)]
+            done_rows = [{k: (int(v) if k == "epoch" else float(v) if v not in ("", None) else np.nan)
+                          for k, v in r.items()} for r in csv.DictReader(f)]
         print(f"Resuming from {last_path}: {len(done_rows)} epochs already done")
         model = tf.keras.models.load_model(last_path)
     else:
@@ -434,9 +461,11 @@ def main():
             input_shape=X.shape[1:], num_classes=len(LABEL_MAP), normalizer=normalizer,
             dropout=args.dropout, norm=args.norm,
         )
+        optimizer = (tf.keras.optimizers.AdamW(learning_rate=args.lr, weight_decay=args.weight_decay)
+                     if args.weight_decay > 0 else tf.keras.optimizers.Adam(learning_rate=args.lr))
         model.compile(
-            optimizer=tf.keras.optimizers.Adam(learning_rate=args.lr),
-            loss="sparse_categorical_crossentropy",
+            optimizer=optimizer,
+            loss=sparse_focal_loss if args.focal_loss else "sparse_categorical_crossentropy",
             metrics=["accuracy"],
         )
     model.summary()
@@ -457,6 +486,9 @@ def main():
         # Saved after every epoch so a stopped run can continue with --resume.
         tf.keras.callbacks.ModelCheckpoint(last_path),
     ]
+    if args.reduce_lr:
+        callbacks.append(tf.keras.callbacks.ReduceLROnPlateau(
+            monitor="val_macro_f1", mode="max", factor=0.5, patience=2, min_lr=1e-6, verbose=1))
     if not args.no_early_stop:
         callbacks.append(tf.keras.callbacks.EarlyStopping(
             monitor="val_macro_f1", mode="max", patience=args.patience))

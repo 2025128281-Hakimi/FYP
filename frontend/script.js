@@ -6,6 +6,11 @@
 const COMBINED_SCORE = true;
 const MODEL_WEIGHT = 0.5;
 
+// RAW_MIC_AUDIO = true : Chrome's noise suppression, echo cancellation and automatic volume
+//                        are turned OFF, so the model hears audio closer to its training clips.
+// RAW_MIC_AUDIO = false: old behaviour (Chrome processes the microphone audio).
+const RAW_MIC_AUDIO = false;
+
 function labelFromScore(score) {
     if (score >= 80) return "good";
     if (score < 55) return "poor";
@@ -282,11 +287,14 @@ if (startAnalysis && stopAnalysis) {
 
     function updateLiveMetrics() {
         const elapsedMin = Math.max((Date.now() - sessionStartTime) / 60000, 1 / 60);
-        const wpm = Math.round(totalWords / elapsedMin);
+        // Include the sentence Chrome is still drafting, otherwise WPM stays "--"
+        // when Chrome keeps a long sentence as a draft and never marks it final.
+        const liveWords = totalWords + splitWords(pendingInterim).length;
+        const wpm = Math.round(liveWords / elapsedMin);
 
         if (recognitionSupported) {
-            speechRateValue.textContent = totalWords > 0 ? wpm : "--";
-            if (totalWords > 0) {
+            speechRateValue.textContent = liveWords > 0 ? wpm : "--";
+            if (liveWords > 0) {
                 if (wpm >= 110 && wpm <= 160) {
                     speechRateStatus.textContent = "Good";
                     setStatusClass(speechRateStatus, "good");
@@ -374,7 +382,8 @@ if (startAnalysis && stopAnalysis) {
     function pickTip(now) {
         const windowStart = Math.max(sessionStartTime, now - TIP_WINDOW_MS);
         const windowMin = (now - windowStart) / 60000;
-        const words = wordEvents.filter((e) => e.t >= windowStart).reduce((s, e) => s + e.n, 0);
+        const words = wordEvents.filter((e) => e.t >= windowStart).reduce((s, e) => s + e.n, 0)
+            + splitWords(pendingInterim).length;   // the sentence still being drafted
         const wpm = Math.round(words / windowMin);
         const fillers = fillerTimes.filter((t) => t >= windowStart).length + pendingDraftFillers;
         const pauses = pauseTimes.filter((t) => t >= windowStart).length;
@@ -637,7 +646,11 @@ if (startAnalysis && stopAnalysis) {
         resetTips();
 
         try {
-            micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            micStream = await navigator.mediaDevices.getUserMedia({
+                audio: RAW_MIC_AUDIO
+                    ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+                    : true,
+            });
         } catch (err) {
             if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
                 showBanner(

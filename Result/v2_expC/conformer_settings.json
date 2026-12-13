@@ -1,0 +1,17 @@
+{
+  "rubric": "v1",
+  "augment": true,
+  "norm": "layer",
+  "dropout": 0.3,
+  "lr": 0.0001,
+  "batch_size": 16,
+  "epochs": 40,
+  "patience": 8,
+  "seed": 42,
+  "limit": null,
+  "no_early_stop": false,
+  "oversample_good": 2,
+  "focal_loss": true,
+  "weight_decay": 0.0001,
+  "reduce_lr": true
+}

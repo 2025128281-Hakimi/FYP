@@ -114,6 +114,18 @@ class ConformerBlock(layers.Layer):
         return self.final_ln(x)
 
 
+@register_keras_serializable(package="conformer_model")
+def sparse_focal_loss(y_true, y_pred):
+    """Focal loss (Lin et al., 2017) for integer labels: like cross-entropy, but clips the
+    model already gets right (high probability) count less, so training focuses on hard ones.
+    gamma = 2, the value used in the original paper."""
+    gamma = 2.0
+    y_true = tf.cast(tf.reshape(y_true, [-1]), tf.int32)
+    p_true = tf.gather(y_pred, y_true, axis=1, batch_dims=1)
+    p_true = tf.clip_by_value(p_true, 1e-7, 1.0)
+    return -tf.pow(1.0 - p_true, gamma) * tf.math.log(p_true)
+
+
 def build_conformer_model(
     input_shape: tuple,
     num_classes: int = 3,
